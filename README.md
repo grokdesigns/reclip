@@ -53,7 +53,7 @@ All settings are environment variables:
 | `RECLIP_FILE_TTL` | `3600` | Seconds to keep finished files on the server (`0` = forever) |
 | `RECLIP_NO_UPDATE` | _(off)_ | Set to `1` to skip updating yt-dlp on startup |
 
-MP4 downloads are made compatible with iOS Photos/Messages (H.264 or HEVC + AAC). Resolutions only available as VP9/AV1 (typically YouTube 1440p and above) are re-encoded, which can take a while.
+MP4 downloads are always rewritten to be compatible with iOS Photos/Messages (H.264 or HEVC + stereo AAC-LC); video that already qualifies is copied without quality loss. Resolutions only available as VP9/AV1 (typically YouTube 1440p and above) are re-encoded, which can take a while.
 
 ## Usage
 

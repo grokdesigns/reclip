@@ -591,6 +591,11 @@
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
       } else if (c.status === 'downloading') {
         actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>`;
+      } else if (c.status === 'saving') {
+        actionHtml = `<span class="card-status downloading"><span class="spin"></span> Saving...</span>`;
+      } else if (c.status === 'done' && c.saveError) {
+        actionHtml = `<button class="card-dl-btn" onclick="saveCard(${idx})">Save again</button>
+          <span class="card-status error">${esc(c.saveError)}</span>`;
       } else if (c.status === 'done') {
         actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
           <span class="card-status done">${esc(c.filename || '')}</span>`;
@@ -668,6 +673,7 @@
             clearInterval(iv);
             c.status = 'done';
             c.filename = data.filename;
+            c.size = data.size;
             renderCard(idx);
             saveCard(idx);
           } else if (data.status === 'error') {
@@ -685,13 +691,56 @@
       }, 1000);
     }
 
-    function saveCard(idx) {
-      const c = cardData[idx];
-      if (!c.jobId) return;
+    // Above this, let the browser stream to disk instead of holding it in memory
+    const MAX_VERIFIED_BYTES = 500 * 1024 * 1024;
+
+    // Fetch a finished file and make sure all of it arrived. Browser-managed
+    // downloads can be cut short without any error, leaving a video that plays
+    // but that iMessage refuses to send.
+    async function fetchComplete(url, size, attempts = 3) {
+      for (let i = 0; i < attempts; i++) {
+        try {
+          const res = await fetch(url, { cache: 'no-store' });
+          if (res.status === 404) throw Object.assign(new Error('File expired, download it again'), { fatal: true });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob.size === size) return blob;
+          }
+        } catch (err) {
+          if (err.fatal) throw err;
+        }
+      }
+      throw new Error('File arrived incomplete, try again');
+    }
+
+    function triggerSave(href, filename) {
       const a = document.createElement('a');
-      a.href = `/api/file/${c.jobId}`;
-      a.download = c.filename || '';
+      a.href = href;
+      a.download = filename || '';
       a.click();
+    }
+
+    async function saveCard(idx) {
+      const c = cardData[idx];
+      if (!c.jobId || c.status === 'saving') return;
+      const url = `/api/file/${c.jobId}`;
+      if (!c.size || c.size > MAX_VERIFIED_BYTES) {
+        triggerSave(url, c.filename);
+        return;
+      }
+      c.status = 'saving';
+      c.saveError = null;
+      renderCard(idx);
+      try {
+        const blobUrl = URL.createObjectURL(await fetchComplete(url, c.size));
+        triggerSave(blobUrl, c.filename);
+        // iOS asks before saving, so keep the data around for a while
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000);
+      } catch (err) {
+        c.saveError = err.message;
+      }
+      c.status = 'done';
+      renderCard(idx);
     }
 
     async function dlAll() {

@@ -6,6 +6,7 @@ import uuid
 import glob
 import hmac
 import json
+import math
 import socket
 import ipaddress
 import subprocess
@@ -158,56 +159,108 @@ def cleanup_expired():
             pass
 
 
-# Codecs iOS Photos/Messages accept inside an MP4. YouTube's higher resolutions
-# are VP9/AV1 with Opus audio, which play in VLC but can't be saved to Photos.
-APPLE_VCODECS = {"h264", "hevc"}
-APPLE_ACODECS = {"aac", "alac", "mp3"}
+# Every video is normalised to one conservative MP4 layout for iOS Photos and
+# iMessage: H.264 (or hvc1-tagged HEVC) 8-bit 4:2:0 plus stereo AAC-LC. Streams
+# that already qualify are copied, so most downloads only need a fast remux.
+H264_PROFILES = {"Constrained Baseline", "Baseline", "Main", "High"}
 
 
-def is_apple_vcodec(vcodec):
-    return (vcodec or "").startswith(("avc1", "avc3", "hvc1", "hev1"))
+def vcodec_rank(vcodec):
+    """Prefer H.264, then HEVC, then codecs that need re-encoding."""
+    vcodec = vcodec or ""
+    if vcodec.startswith(("avc1", "avc3")):
+        return 2
+    return 1 if vcodec.startswith(("hvc1", "hev1")) else 0
 
 
-def probe_codecs(path):
+def probe_media(path):
+    """Return (video stream, audio stream, duration in seconds)."""
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt",
-         "-of", "json", path],
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
         capture_output=True, text=True, timeout=60,
     )
-    streams = json.loads(result.stdout or "{}").get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    info = json.loads(result.stdout or "{}")
+    streams = info.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
-    return video, audio
+    return video, audio, float(info.get("format", {}).get("duration") or 0)
+
+
+def apple_ffmpeg_args(video, audio, duration):
+    """Build the ffmpeg output options that make these streams Apple-friendly."""
+    args = []
+    video_timescale = 0
+    audio_rate = 0
+
+    if video:
+        vcodec = video.get("codec_name")
+        copy_video = video.get("pix_fmt") in ("yuv420p", "yuvj420p") and (
+            vcodec == "hevc" or (vcodec == "h264" and video.get("profile") in H264_PROFILES))
+        # Apple doesn't recognise matrix 5 (bt470bg). Matrix 6 (smpte170m) has
+        # identical coefficients, so relabelling doesn't alter the picture.
+        fix_matrix = video.get("color_space") == "bt470bg"
+        if copy_video:
+            args += ["-c:v", "copy"]
+            if fix_matrix:
+                args += ["-bsf:v", f"{vcodec}_metadata=matrix_coefficients=6"]
+            if vcodec == "hevc":
+                args += ["-tag:v", "hvc1"]
+            video_timescale = int(video.get("time_base", "1/90000").split("/")[1])
+            while video_timescale < 10000:
+                video_timescale *= 2
+        else:
+            # 4:2:0 needs even dimensions
+            filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+            if fix_matrix:
+                filters += ",setparams=colorspace=smpte170m"
+            args += ["-vf", filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+            video_timescale = 90000
+        if fix_matrix:
+            args += ["-colorspace", "smpte170m"]
+        args += ["-video_track_timescale", str(video_timescale)]
+
+    if audio:
+        audio_rate = int(audio.get("sample_rate") or 0)
+        if (audio.get("codec_name") == "aac" and audio.get("profile") == "LC"
+                and audio.get("channels") in (1, 2) and audio_rate in (44100, 48000)):
+            args += ["-c:a", "copy"]
+        else:
+            # HE-AAC, Opus, surround etc.
+            audio_rate = audio_rate if audio_rate in (44100, 48000) else 48000
+            args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", str(audio_rate)]
+
+    # ffmpeg 7 defaults to a millisecond movie clock, which rounds track lengths
+    # past the end of the media. Use a clock both tracks divide into exactly,
+    # unless that would overflow the 32-bit duration fields on long videos.
+    timescale = math.lcm(video_timescale or 1, audio_rate or 1)
+    if timescale * (duration + 1) >= 2 ** 32:
+        timescale = video_timescale or audio_rate
+    return args + ["-movie_timescale", str(timescale), "-movflags", "+faststart"]
 
 
 def make_apple_compatible(path):
-    """Re-encode only the streams iOS can't import, then rewrite in place."""
-    video, audio = probe_codecs(path)
-    vcodec = video.get("codec_name")
-    acodec = audio.get("codec_name")
-    video_ok = not video or (vcodec in APPLE_VCODECS and video.get("pix_fmt") in (None, "yuv420p", "yuvj420p"))
-    audio_ok = not audio or acodec in APPLE_ACODECS
-    # HEVC must carry the hvc1 tag or iOS refuses it, so remux even when codecs are fine
-    if video_ok and audio_ok and vcodec != "hevc":
-        return
-
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0?", "-map", "0:a:0?"]
-    if video_ok:
-        cmd += ["-c:v", "copy"] + (["-tag:v", "hvc1"] if vcodec == "hevc" else [])
-    else:
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
-    cmd += ["-c:a", "copy"] if audio_ok else ["-c:a", "aac", "-b:a", "192k"]
+    """Rewrite a downloaded video as an iMessage-safe MP4 and return its path."""
+    video, audio, duration = probe_media(path)
+    final = os.path.splitext(path)[0] + ".mp4"
     tmp = path + ".apple.mp4"
-    cmd += ["-movflags", "+faststart", tmp]
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", path]
+    for stream in (video, audio):
+        if stream:
+            cmd += ["-map", f"0:{stream['index']}"]
+    cmd += ["-map_chapters", "-1"] + apple_ffmpeg_args(video, audio, duration) + [tmp]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip().split("\n")[-1] or "ffmpeg conversion failed")
-        os.replace(tmp, path)
+        os.replace(tmp, final)
+        if path != final:
+            os.remove(path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+    return final
 
 
 def run_download(job_id, url, format_choice, format_id):
@@ -264,10 +317,12 @@ def _download(job, job_id, url, format_choice, format_id):
                 except OSError:
                     pass
 
-        if chosen.endswith(".mp4"):
-            make_apple_compatible(chosen)
+        if format_choice == "video":
+            chosen = make_apple_compatible(chosen)
 
         job["file"] = chosen
+        # Lets the page check that the whole file arrived before saving it
+        job["size"] = os.path.getsize(chosen)
         ext = os.path.splitext(chosen)[1]
         title = job.get("title", "").strip()
         # Sanitize title for filename
@@ -306,9 +361,9 @@ def get_info():
         info = parse_ytdlp_json(result.stdout)
 
         # Build quality options — keep best format per resolution, preferring
-        # H.264/HEVC so the result saves to iOS Photos without re-encoding
+        # H.264, then HEVC, so the result works on iOS without re-encoding
         def rank(f):
-            return (is_apple_vcodec(f.get("vcodec")), f.get("tbr") or 0)
+            return (vcodec_rank(f.get("vcodec")), f.get("tbr") or 0)
 
         best_by_height = {}
         for f in info.get("formats", []):
@@ -405,6 +460,7 @@ def check_status(job_id):
         "status": job["status"],
         "error": job.get("error"),
         "filename": job.get("filename"),
+        "size": job.get("size"),
     })
 
 
