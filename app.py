@@ -7,6 +7,7 @@ import glob
 import hmac
 import json
 import math
+import shutil
 import socket
 import ipaddress
 import subprocess
@@ -32,6 +33,14 @@ MAX_PENDING_JOBS = int(os.environ.get("RECLIP_MAX_PENDING", 20))
 MAX_PLAYLIST_ITEMS = int(os.environ.get("RECLIP_MAX_PLAYLIST", 100))
 # Seconds to keep finished files before deleting them (0 keeps them forever)
 FILE_TTL = int(os.environ.get("RECLIP_FILE_TTL", 3600))
+
+# YouTube needs a JavaScript runtime (Deno). With one, skip yt-dlp's "visionos"
+# client, whose downloads randomly fail with HTTP 403 partway through:
+# https://github.com/yt-dlp/yt-dlp/issues/18323. Without one it's the only
+# client that works, so leave the defaults alone.
+YTDLP = ["yt-dlp"]
+if shutil.which("deno"):
+    YTDLP += ["--extractor-args", "youtube:player_client=default,-visionos"]
 
 FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -60,12 +69,15 @@ def parse_ytdlp_json(stdout):
     raise ValueError("yt-dlp returned no data")
 
 
-def ytdlp_error(stderr):
-    """Return yt-dlp's own ERROR line (useful to the UI) and nothing else."""
+def ytdlp_error(stderr, url):
+    """Log why yt-dlp failed and return its own ERROR line for the UI."""
+    error = "yt-dlp failed"
     for line in reversed(stderr.strip().split("\n")):
         if line.startswith("ERROR:"):
-            return line[:300]
-    return "yt-dlp failed"
+            error = line[:300]
+            break
+    app.logger.error("yt-dlp failed for %s: %s", url, error)
+    return error
 
 
 def check_url(url):
@@ -276,7 +288,7 @@ def run_download(job_id, url, format_choice, format_id):
 def _download(job, job_id, url, format_choice, format_id):
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
-    cmd = ["yt-dlp", "--no-playlist", "-o", out_template]
+    cmd = YTDLP + ["--no-playlist", "-o", out_template]
 
     if format_choice == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
@@ -294,7 +306,7 @@ def _download(job, job_id, url, format_choice, format_id):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if result.returncode != 0:
             job["status"] = "error"
-            job["error"] = ytdlp_error(result.stderr)
+            job["error"] = ytdlp_error(result.stderr, url)
             return
 
         files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
@@ -352,11 +364,11 @@ def get_info():
     if error:
         return jsonify({"error": error}), 400
 
-    cmd = ["yt-dlp", "--no-playlist", "-j", "--", url]
+    cmd = YTDLP + ["--no-playlist", "-j", "--", url]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return jsonify({"error": ytdlp_error(result.stderr)}), 400
+            return jsonify({"error": ytdlp_error(result.stderr, url)}), 400
 
         info = parse_ytdlp_json(result.stdout)
 
@@ -402,11 +414,11 @@ def get_playlist_info():
     if error:
         return jsonify({"error": error}), 400
 
-    cmd = ["yt-dlp", "--flat-playlist", "--playlist-end", str(MAX_PLAYLIST_ITEMS), "-J", "--", url]
+    cmd = YTDLP + ["--flat-playlist", "--playlist-end", str(MAX_PLAYLIST_ITEMS), "-J", "--", url]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
-            return jsonify({"error": ytdlp_error(result.stderr)}), 400
+            return jsonify({"error": ytdlp_error(result.stderr, url)}), 400
 
         info = json.loads(result.stdout)
         entries = info.get("entries") or []
